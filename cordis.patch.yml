@@ -1,0 +1,29 @@
+# DeepSeek Harness plugin mount declaration for dsh-textbook-mineru.
+# Paths below are machine-local defaults taken from the development spec;
+# override via a local profile patch (never commit personal overrides).
+- insert:
+    - id: textbook-mineru
+      name: dsh-textbook-mineru
+      config:
+        pythonExe: "C:\\Users\\pgc\\.workbuddy\\binaries\\python\\envs\\default\\Scripts\\python.exe"
+        mineruExe: "D:\\dsh\\selfstudy\\mineru\\.venv\\Scripts\\mineru-kit.exe"
+        mineruHome: "D:\\dsh\\selfstudy\\mineru-home"
+        mineruTier: "standard"
+        chemdrawExe: "C:\\Users\\pgc\\.workbuddy\\skills\\chemdraw-automation\\.venv\\Scripts\\chemdraw-auto.exe"
+        html2docxScript: "C:\\Users\\pgc\\.workbuddy\\skills\\html2docx\\scripts\\html2docx.py"
+        toolsDir: "D:\\workbuddy\\sutdy\\tools"
+        xelatexExe: "xelatex"
+        textbookDir: "D:\\workbuddy\\教材"
+        outputDir: "D:\\workbuddy\\sutdy\\outputs"
+        keepBuildHtml: true
+        buildHtmlDir: "_build"
+        mineruMode: "auto"
+        mineruBackend: "pipeline"
+        selfstudy:
+          enabled: true
+          repoDir: "D:\\dsh\\selfstudy\\dsh-selfstudy"
+          vaultDir: "D:\\dsh\\selfstudy\\data\\vault"
+          dataDir: "D:\\dsh\\selfstudy\\data"
+          apiBaseUrl: "http://127.0.0.1:4935/selfstudy"
+          apiCookie: ""
+          apiToken: ""

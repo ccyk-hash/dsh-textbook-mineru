@@ -1,0 +1,70 @@
+{
+  "books": {
+    "organic_7th": {
+      "title": "有机化学（第七版）",
+      "subjectId": "organic",
+      "file": "有机化学(第七版) (天津大学有机化学教研室 赵温涛 王光伟 马宁 聂晶 黄跟平 编) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
+      "fileGlob": "有机化学*第七版*.pdf",
+      "pdfPageOffset": 18,
+      "needsRotationCheck": true,
+      "hasTextLayer": false
+    },
+    "physics_up_2nd": {
+      "title": "大学物理学 上册（第2版）",
+      "subjectId": "physics_up",
+      "file": "大学物理学 上册 2版 (施建青主编) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
+      "fileGlob": "*大学物理学*上册*.pdf",
+      "pdfPageOffset": 8,
+      "needsRotationCheck": false,
+      "hasTextLayer": false
+    },
+    "physics_down_2nd": {
+      "title": "大学物理学 下册（第2版）",
+      "subjectId": "physics_down",
+      "file": "大学物理学 下册 第2版 (施建青主编) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
+      "fileGlob": "*大学物理学*下册*.pdf",
+      "pdfPageOffset": 7,
+      "needsRotationCheck": false,
+      "hasTextLayer": false
+    },
+    "pchem_up": {
+      "title": "物理化学 上册（吕德义 等）",
+      "subjectId": "pchem_up",
+      "file": "物理化学 上 (吕德义，李小年，刘宗建主编, 吕德义, 许建帼, 刘宗健主编, 吕德义, 许建帼 etc.) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
+      "fileGlob": "*物理化学*上*.pdf",
+      "pdfPageOffset": 12,
+      "chapterOverrides": {
+        "5": 13
+      },
+      "needsRotationCheck": false,
+      "hasTextLayer": false
+    },
+    "biochem_up": {
+      "title": "生物化学 上册（朱圣庚 徐长法）",
+      "subjectId": "biochem",
+      "file": "生物化学 上册 (朱圣庚,徐长法) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
+      "fileGlob": "*生物化学*上册*.pdf",
+      "pdfPageOffset": 15,
+      "needsRotationCheck": false,
+      "hasTextLayer": false
+    },
+    "marxism_2023": {
+      "title": "马克思主义基本原理（2023年版）",
+      "subjectId": "marxism",
+      "file": "马克思主义基本原理(2023年版)【数字版】 (马克思主义基本原理编写组) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
+      "fileGlob": "*马克思主义基本原理*2023*.pdf",
+      "pdfPageOffset": 8,
+      "needsRotationCheck": false,
+      "hasTextLayer": true
+    },
+    "maogai_2023": {
+      "title": "毛泽东思想和中国特色社会主义理论体系概论（2023年版）",
+      "subjectId": "maogai",
+      "file": "毛泽东思想和中国特色社会主义理论体系概论 (高等教育出版社) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
+      "fileGlob": "*毛泽东思想和中国特色社会主义理论体系概论*.pdf",
+      "pdfPageOffset": 8,
+      "needsRotationCheck": false,
+      "hasTextLayer": true
+    }
+  }
+}

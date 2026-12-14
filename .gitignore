@@ -1,0 +1,20 @@
+# Node / TypeScript
+node_modules/
+lib/
+*.tsbuildinfo
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Pipeline intermediates & outputs
+tmp_test/
+_build/
+verify_crops/
+*.docx
+*.pdf
+*.log
+
+# Local machine path overrides (keep cordis.patch.yml template or use local profile patch)
+.env

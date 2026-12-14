@@ -1,0 +1,43 @@
+{
+  "name": "dsh-textbook-mineru",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness 教材精讲与 MinerU 自动化插件（Markdown 唯一中继 + html2docx 包裹 + XeLaTeX 双路径）",
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js"
+  },
+  "files": [
+    "lib",
+    "config",
+    "scripts",
+    "python",
+    "cordis.patch.yml"
+  ],
+  "scripts": {
+    "build": "tsdown src/index.ts --format esm --dts --out-dir lib",
+    "prepare": "npm run build"
+  },
+  "engines": {
+    "node": ">=22.0.0",
+    "dsh": ">=0.1.5-rc.3 <0.4.0-0"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.0",
+    "@deepseek-ai/dsh-tools": ">=0.1.5-rc.3 <0.4.0-0"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "4.1.0",
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
+    "@types/node": "^22.20.8",
+    "tsdown": "^0.12.0",
+    "typescript": "5.6.3"
+  }
+}
