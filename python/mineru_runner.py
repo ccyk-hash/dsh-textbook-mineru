@@ -231,6 +231,130 @@ def normalize_content_list(content_list: Any, start_pdf_1based: int, print_start
     return out
 
 
+# ---------------------------------------------------------------------------
+# U-06: next-chapter boundary detection (manifest.detectedNextChapter)
+# ---------------------------------------------------------------------------
+CHAPTER_MARKDOWN_HEADING_RE = re.compile(r"^#{1,2}\s*第\s*\d+\s*章\b")
+CHAPTER_PLAIN_HEADING_RE = re.compile(r"^第\s*\d+\s*章\b")
+
+
+def _heading_plain_text(text: str) -> str:
+    """Strip Markdown heading markers / surrounding whitespace from one line."""
+    return text.lstrip("\ufeff").strip().lstrip("#").strip()
+
+
+def _match_markdown_chapter(line: str) -> str | None:
+    candidate = line.lstrip("\ufeff").strip()
+    if CHAPTER_MARKDOWN_HEADING_RE.match(candidate):
+        return _heading_plain_text(candidate)
+    return None
+
+
+def _match_content_chapter(item: Any) -> str | None:
+    """Match a raw MinerU content_list heading entry (type=text, level 1/2)."""
+    if not isinstance(item, dict) or item.get("type") != "text":
+        return None
+    level = item.get("text_level")
+    if isinstance(level, bool) or level not in (1, 2):
+        return None
+    raw = item.get("text")
+    if not isinstance(raw, str):
+        return None
+    candidate = _heading_plain_text(raw)
+    if CHAPTER_PLAIN_HEADING_RE.match(candidate):
+        return candidate
+    return None
+
+
+def _title_key(text: str) -> str:
+    return re.sub(r"\s+", "", _heading_plain_text(text)).casefold()
+
+
+def _content_page_as_abs_1based(item: dict[str, Any]) -> int | None:
+    raw = item.get("page_idx")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        return int(raw) + 1
+    except (TypeError, ValueError):
+        return None
+
+
+def _pdf_page_for_markdown_title(content_list: Any, title: str) -> int | None:
+    """Map a Markdown heading title to raw content_list.page_idx + 1."""
+    if not isinstance(content_list, list):
+        return None
+    key = _title_key(title)
+    # Prefer genuine heading entries; fall back to any text block with the same title.
+    for require_heading in (True, False):
+        for item in content_list:
+            if not isinstance(item, dict) or item.get("type") != "text":
+                continue
+            if require_heading:
+                level = item.get("text_level")
+                if isinstance(level, bool) or level not in (1, 2):
+                    continue
+            raw_text = item.get("text")
+            if not isinstance(raw_text, str) or _title_key(raw_text) != key:
+                continue
+            page = _content_page_as_abs_1based(item)
+            if page is not None:
+                return page
+    return None
+
+
+def detect_next_chapter(markdown_text: Any, content_list: Any = None) -> dict[str, Any] | None:
+    """Detect the *next* chapter heading after the main chapter heading.
+
+    Returns ``{"title": str, "line": int, "pdfPage": int | None}`` or ``None``.
+
+    Primary source is markdown.md (first matching H1/H2 chapter heading opens the
+    main chapter scope; the next match is reported).  ``line`` is the physical
+    1-based line number in markdown.md.  The PDF page is resolved through a
+    matching raw MinerU content_list entry using the absolute formula
+    ``page_idx + 1`` (raw page_idx is 0-based).
+
+    When Markdown has no later match, raw content_list entries with
+    ``type == "text"`` and ``text_level in (1, 2)`` are used as fallback; there
+    ``line`` is ``None`` and ``pdfPage`` is page_idx + 1 directly.
+    """
+    if not isinstance(markdown_text, str):
+        markdown_text = ""
+    lines = markdown_text.splitlines()
+    first_seen = False
+    for idx, line in enumerate(lines):
+        title = _match_markdown_chapter(line)
+        if title is None:
+            continue
+        if not first_seen:
+            # The first chapter heading is the main chapter; start scanning
+            # from its following line rather than assuming physical line 2.
+            first_seen = True
+            continue
+        return {
+            "title": title,
+            "line": idx + 1,
+            "pdfPage": _pdf_page_for_markdown_title(content_list, title),
+        }
+
+    # Markdown did not yield a later boundary: fall back to content_list.
+    if isinstance(content_list, list):
+        first_content_seen = False
+        for item in content_list:
+            title = _match_content_chapter(item)
+            if title is None:
+                continue
+            if not first_content_seen:
+                first_content_seen = True
+                continue
+            return {
+                "title": title,
+                "line": None,
+                "pdfPage": _content_page_as_abs_1based(item),
+            }
+    return None
+
+
 def truncate_by_title(middle: dict[str, Any], content_list: Any, title: str,
                       buffer_page: int | None = None) -> tuple[dict[str, Any], Any, dict[str, Any]]:
     """Drop blocks with bbox.y0 >= the matched title's y0 (and everything after).
@@ -469,6 +593,7 @@ def main(argv: list[str] | None = None) -> int:
                 manifest = {"bookId": args.book_id, "startPrint": args.start_print,
                             "endPrint": args.end_print, "pdfPages": [start_pdf, end_pdf],
                             "source": "text_layer", "truncatedByNextSection": False,
+                            "detectedNextChapter": detect_next_chapter(md, []),
                             "verifyCrops": []}
                 (out_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2),
                                                        encoding="utf-8")
@@ -505,6 +630,10 @@ def main(argv: list[str] | None = None) -> int:
         if not md.strip() and not total_text.strip():
             log({"event": "error", "code": "MINERU_FAILED", "message": "empty text from scanned slice"})
             return 3
+
+        # Detect on raw MinerU content_list (raw page_idx is 0-based) before
+        # normalization rewrites page_idx to 1-based absolute pages.
+        detected_next_chapter = detect_next_chapter(md, content_list)
 
         middle = normalize_middle(middle, start_pdf, args.start_print)
         content_list = normalize_content_list(content_list, start_pdf, args.start_print)
@@ -558,6 +687,7 @@ def main(argv: list[str] | None = None) -> int:
             "pageIdxBase": 1,
             "truncatedByNextSection": truncated,
             "truncation": cut_info,
+            "detectedNextChapter": detected_next_chapter,
             "verifyCrops": verify,
             "pdf": str(pdf_path),
         }

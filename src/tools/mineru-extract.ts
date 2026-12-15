@@ -87,6 +87,26 @@ export async function runMineruExtract(
 
     progress({ tool: "tb_mineru_extract", phase: "done", message: `输出目录 ${outDir}` });
 
+    const manifestRecord = manifest && typeof manifest === "object" && !Array.isArray(manifest)
+      ? manifest as Record<string, any>
+      : undefined;
+    const detectedNextChapter = manifestRecord?.detectedNextChapter ?? null;
+    const warnings: string[] = [];
+    if (detectedNextChapter && typeof detectedNextChapter === "object") {
+      const boundary = detectedNextChapter as Record<string, any>;
+      const locations: string[] = [];
+      if (typeof boundary.line === "number" && Number.isFinite(boundary.line)) {
+        locations.push(`markdown 第 ${boundary.line} 行`);
+      }
+      if (typeof boundary.pdfPage === "number" && Number.isFinite(boundary.pdfPage)) {
+        locations.push(`原 PDF 第 ${boundary.pdfPage} 页`);
+      }
+      const where = locations.length > 0 ? `（${locations.join(" / ")}）` : "";
+      warnings.push(
+        `检测到下一章边界标题「${String(boundary.title ?? "")}」${where}，写作时请在此标题前截断。`,
+      );
+    }
+
     return ok(
       {
         outDir,
@@ -94,6 +114,8 @@ export async function runMineruExtract(
         middleJson: join(outDir, "middle.json"),
         contentListJson: join(outDir, "content_list.json"),
         manifest,
+        detectedNextChapter,
+        warnings,
         events,
         verifyCropsDir: existsSync(join(outDir, "verify_crops")) ? join(outDir, "verify_crops") : null,
       },

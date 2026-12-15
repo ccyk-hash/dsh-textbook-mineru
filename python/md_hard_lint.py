@@ -21,6 +21,12 @@ Rules (numbered as in dsh_mineru_textbook_plugin_spec.md section 4, Task 4):
   9  placeholders / control chars: <!--PART, [TBD], \x00-\x08
  10  ordered lists interrupted by $$...$$ blocks: WARN, md_to_html.py converts
      them to explicit step paragraphs
+ 11  images in prose: a balanced-bracket scanner handles nested [...] in alt
+     text and skips fenced/inline code; image paths/titles use the Markdown
+     destination rules
+ 12  unsupported tilde subscripts in prose: WARN on ~sub~ notation outside
+     fenced/inline code and math, while leaving numeric ranges such as 10~20
+     alone
 
 CLI (adjudicated by Gemini):
   python md_hard_lint.py <md_or_dir> [--figs-dir DIR] [--json]
@@ -32,7 +38,9 @@ Exit code: 0 if no ERROR, 1 if any ERROR, 2 if input missing.
 from __future__ import annotations
 
 import argparse
+import glob
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -41,7 +49,44 @@ from pathlib import Path
 # helpers to scan fenced code / inline code so that examples are not linted
 # ---------------------------------------------------------------------------
 
-FENCE_RE = re.compile(r"^```(.*)$")
+INLINE_MATH_RE = re.compile(r"(?<!\$)\$(?!\$)([^$\n]+?)(?<!\$)\$(?!\$)")
+TILDE_SUB_RE = re.compile(r"~[A-Za-z0-9+\-−/]{1,10}~")
+
+
+def _opening_fence(line: str):
+    """Return (marker_char, run_length) for a CommonMark-style fence opener."""
+    m = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line.rstrip("\r"))
+    if not m:
+        return None
+    run, info = m.groups()
+    # A backtick fence's info string may not contain a backtick.
+    if run[0] == "`" and "`" in info:
+        return None
+    return run[0], len(run)
+
+
+def _is_closing_fence(line: str, marker: str, run_length: int) -> bool:
+    m = re.match(r"^ {0,3}(`+|~+)[ \t]*\r?$", line)
+    return bool(m and m.group(1)[0] == marker and len(m.group(1)) >= run_length)
+
+
+def strip_fenced_blocks(text: str) -> str:
+    """Blank fenced code blocks (``` or ~~~), preserving every newline/line number."""
+    out: list[str] = []
+    fence = None
+    for line in text.split("\n"):
+        if fence is not None:
+            if _is_closing_fence(line, fence[0], fence[1]):
+                fence = None
+            out.append("")
+            continue
+        opened = _opening_fence(line)
+        if opened is not None:
+            fence = opened
+            out.append("")
+        else:
+            out.append(line)
+    return "\n".join(out)
 
 
 def split_math_and_code(text: str):
@@ -55,26 +100,26 @@ def split_math_and_code(text: str):
     """
     lines = text.split("\n")
     segs = []
-    in_fence = False
-    fence_lang = ""
+    fence = None
     fence_start = 0
+    fence_lines: list[str] = []
     in_display = False
     disp_buf: list[str] = []
     disp_start = 0
     for idx, line in enumerate(lines, start=1):
         s = line.strip()
-        if in_fence:
-            if s.startswith("```"):
+        if fence is not None:
+            if _is_closing_fence(line, fence[0], fence[1]):
                 # closing fence
                 segs.append(("code", fence_start, "\n".join(fence_lines)))
-                in_fence = False
+                fence = None
                 fence_lines = []
             else:
                 fence_lines.append(line)
             continue
-        if not in_fence and s.startswith("```"):
-            in_fence = True
-            fence_lang = s[3:].strip()
+        opened = _opening_fence(line)
+        if opened is not None:
+            fence = opened
             fence_start = idx
             fence_lines = []
             continue
@@ -113,17 +158,191 @@ def split_math_and_code(text: str):
         segs.append(("text", idx, line))
     if in_display:
         segs.append(("display", disp_start, "\n".join(disp_buf)))
-    if in_fence:
+    if fence is not None:
         segs.append(("code", fence_start, "\n".join(fence_lines)))
     return segs
 
 
+def _backtick_run_length(text: str, start: int) -> int:
+    end = start
+    while end < len(text) and text[end] == "`":
+        end += 1
+    return end - start
+
+
+def _find_code_span_end(text: str, start: int) -> int | None:
+    """Return the index just past a closing backtick run, or None if unmatched."""
+    run_length = _backtick_run_length(text, start)
+    i = start + run_length
+    while i < len(text):
+        if text[i] != "`":
+            i += 1
+            continue
+        candidate_length = _backtick_run_length(text, i)
+        i += candidate_length
+        if candidate_length == run_length:
+            return i
+    return None
+
+
 def strip_inline_code(s: str) -> str:
-    return re.sub(r"`[^`]*`", lambda m: " " * len(m.group(0)), s)
+    """Blank inline code spans, including multi-backtick spans, keeping offsets."""
+    chars = list(s)
+    i = 0
+    while i < len(s):
+        if s[i] != "`":
+            i += 1
+            continue
+        end = _find_code_span_end(s, i)
+        if end is None:
+            i += _backtick_run_length(s, i)
+            continue
+        chars[i:end] = [" "] * (end - i)
+        i = end
+    return "".join(chars)
 
 
 def line_of_offset(text: str, off: int) -> int:
     return text.count("\n", 0, off) + 1
+
+
+def _find_closing_bracket(text: str, opening: int) -> int | None:
+    """Match a balanced [...] label, skipping escapes and inline code."""
+    depth = 0
+    i = opening
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "`":
+            end = _find_code_span_end(text, i)
+            if end is not None:
+                i = end
+                continue
+            i += _backtick_run_length(text, i)
+            continue
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return None
+
+
+def _parse_image_destination(text: str, lparen: int):
+    """Parse '(destination "optional title")'; return (path, end_index) or None."""
+    n = len(text)
+    i = lparen + 1
+    while i < n and text[i] in " \t\r\n":
+        i += 1
+    if i >= n:
+        return None
+    if text[i] == "<":
+        start = i + 1
+        i = start
+        while i < n and text[i] != ">":
+            if text[i] in "\r\n<":
+                return None
+            if text[i] == "\\" and i + 1 < n:
+                i += 2
+            else:
+                i += 1
+        if i >= n:
+            return None
+        path = text[start:i]
+        i += 1
+    else:
+        start = i
+        depth = 0
+        while i < n:
+            ch = text[i]
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch in " \t\r\n":
+                break
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                if depth == 0:
+                    break
+                depth -= 1
+            i += 1
+        if depth != 0:
+            return None
+        path = text[start:i]
+
+    while i < n and text[i] in " \t\r\n":
+        i += 1
+    if i < n and text[i] == ")":
+        return path, i + 1
+    if i >= n or text[i] not in "\"'(":
+        return None
+
+    title_open = text[i]
+    title_close = ")" if title_open == "(" else title_open
+    title_depth = 1 if title_open == "(" else 0
+    i += 1
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if title_open == "(":
+            if ch == "(":
+                title_depth += 1
+            elif ch == ")":
+                title_depth -= 1
+                if title_depth == 0:
+                    i += 1
+                    break
+        elif ch == title_close:
+            i += 1
+            title_depth = 0
+            break
+        i += 1
+    if title_depth != 0:
+        return None
+    while i < n and text[i] in " \t\r\n":
+        i += 1
+    if i < n and text[i] == ")":
+        return path, i + 1
+    return None
+
+
+def extract_markdown_images(md_text: str):
+    """Extract (alt, path, line) for inline images in prose, not code blocks."""
+    text = strip_fenced_blocks(md_text)
+    images: list[tuple[str, str, int]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "`":
+            end = _find_code_span_end(text, i)
+            if end is not None:
+                i = end
+                continue
+            i += _backtick_run_length(text, i)
+            continue
+        if ch == "!" and i + 1 < n and text[i + 1] == "[":
+            closing = _find_closing_bracket(text, i + 1)
+            if closing is not None and closing + 1 < n and text[closing + 1] == "(":
+                parsed = _parse_image_destination(text, closing + 1)
+                if parsed is not None:
+                    path, end = parsed
+                    alt = text[i + 2:closing]
+                    images.append((alt, path, line_of_offset(text, i)))
+                    i = end
+                    continue
+        i += 1
+    return images
 
 
 # ---------------------------------------------------------------------------
@@ -191,11 +410,30 @@ def check_text_segment(line: str, idx: int, text_state: dict):
         errs.append(("E7_HTML_SPAN", "raw HTML colspan/rowspan in table; use Markdown table"))
     # inline math $...$ content
     stripped = strip_inline_code(line)
-    for im in re.finditer(r"(?<!\$)\$(?!\$)([^$\n]+?)(?<!\$)\$(?!\$)", stripped):
+    for im in INLINE_MATH_RE.finditer(stripped):
         inner = im.group(1)
         errs.extend(check_banned_commands(inner))
         if re.search(r"\\(qquad|quad|hspace|tag)\b", inner):
             errs.append(("E1_FORMULA_NUM_SPACING", "forbidden spacing macro in inline math"))
+    # rule 12: Pandoc-style ~sub~ in ordinary prose is not supported.
+    # Mask inline math as well as code so formulas such as $k_{-1}$ never warn.
+    prose = INLINE_MATH_RE.sub(lambda m: " " * len(m.group(0)), stripped)
+    for tm in TILDE_SUB_RE.finditer(prose):
+        token = tm.group(0)
+        inner = token[1:-1]
+        start, end = tm.span()
+        inner_is_digits = bool(inner) and all("0" <= c <= "9" for c in inner)
+        before_is_digit = start > 0 and "0" <= prose[start - 1] <= "9"
+        after_is_digit = end < len(prose) and "0" <= prose[end] <= "9"
+        # Adjacent ranges such as 10~20~30 can look like ~20~ to the regex;
+        # both neighbouring characters being digits marks it as a numeric range.
+        if inner_is_digits and before_is_digit and after_is_digit:
+            continue
+        warns.append((
+            "W12_UNSUPPORTED_SUB_SUP",
+            f"第 {idx} 行检测到疑似波浪号下标 '{token}'，当前转换器不支持 ~sub~，"
+            r"请改写为行内公式（如 $\mathrm{H_2O}$ 或 $k_{-1}$）。",
+        ))
     return errs, warns
 
 
@@ -235,8 +473,8 @@ def check_containers(segs):
 def check_images(text: str, md_path: Path, figs_dir: Path | None):
     errs = []
     refs = []
-    for m in re.finditer(r"!\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)", text):
-        refs.append(m.group(1))
+    for _alt, image_path, _line in extract_markdown_images(text):
+        refs.append(image_path)
     # candidate dirs: explicit figs dir, else md_dir/figs then md_dir/images
     if figs_dir is not None:
         dirs = [figs_dir]
@@ -297,7 +535,13 @@ def check_ordered_list_math(segs):
     return warns
 
 
-def lint_text(text: str, md_path: Path, figs_dir: Path | None = None):
+def lint_text(
+    text: str,
+    md_path: Path,
+    figs_dir: Path | None = None,
+    *,
+    image_check: bool = True,
+):
     errs: list[dict] = []
     warns: list[dict] = []
     segs = split_math_and_code(text)
@@ -322,12 +566,16 @@ def lint_text(text: str, md_path: Path, figs_dir: Path | None = None):
             for rule, msg in e:
                 add(errs, rule, f"line {lno}: {msg}")
             for rule, msg in w:
-                add(warns, rule, f"line {lno}: {msg}")
+                if rule == "W12_UNSUPPORTED_SUB_SUP":
+                    add(warns, rule, msg)
+                else:
+                    add(warns, rule, f"line {lno}: {msg}")
 
     for rule, msg in check_containers(segs):
         add(errs, rule, msg)
-    for rule, msg in check_images(text, md_path, figs_dir):
-        add(errs, rule, msg)
+    if image_check:
+        for rule, msg in check_images(text, md_path, figs_dir):
+            add(errs, rule, msg)
     for rule, msg in check_ordered_list_math(segs):
         add(warns, rule, msg)
     return errs, warns
@@ -339,25 +587,214 @@ def lint_file(path: Path, figs_dir: Path | None):
     return {"file": str(path), "errors": errs, "warnings": warns}
 
 
-def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("path", help="markdown file or directory")
-    ap.add_argument("--figs-dir", default=None, help="figures directory for rule 8")
-    ap.add_argument("--json", action="store_true", help="(always) print JSON report")
-    args = ap.parse_args(argv)
-    p = Path(args.path)
-    if not p.exists():
-        print(json.dumps({"ok": False, "error": "INPUT_NOT_FOUND", "path": str(p)}, ensure_ascii=False))
-        return 2
-    files = [p] if p.is_file() else sorted([x for x in p.rglob("*.md") if x.is_file()])
-    figs = Path(args.figs_dir) if args.figs_dir else None
-    reports = [lint_file(f, figs) for f in files]
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".svg"}
+
+
+class LintConfigError(ValueError):
+    """A caller-actionable configuration error (exit code 2)."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def expand_markdown_paths(patterns) -> list[Path]:
+    """Expand files, directories and globs into a sorted, de-duplicated list."""
+    found: list[Path] = []
+    seen: set[str] = set()
+
+    def add(candidate: Path):
+        if not candidate.is_file() or candidate.suffix.lower() != ".md":
+            return
+        absolute = Path(os.path.abspath(str(candidate)))
+        key = os.path.normcase(str(absolute))
+        if key not in seen:
+            seen.add(key)
+            found.append(absolute)
+
+    for raw in patterns:
+        text = str(raw)
+        if os.path.isdir(text):
+            matches = sorted(Path(text).rglob("*.md"))
+        elif os.path.isfile(text):
+            matches = [Path(text)]
+        else:
+            matches = sorted(Path(x) for x in glob.glob(text, recursive=True))
+        for candidate in matches:
+            add(candidate)
+    return found
+
+
+def _infer_image_dirs(md_path: Path) -> list[Path]:
+    """The existing single-file inference, as a set of candidate fig dirs."""
+    candidates = [md_path.parent / name for name in ("figs", "images") if (md_path.parent / name).is_dir()]
+    return candidates if candidates else [md_path.parent / "figs"]
+
+
+def _resolve_global_image_dirs(files: list[Path], figs_dir: Path | None) -> list[Path]:
+    if figs_dir is not None:
+        return [Path(os.path.abspath(str(figs_dir)))]
+
+    inferred_sets: dict[tuple[str, ...], list[Path]] = {}
+    for md_path in files:
+        dirs = _infer_image_dirs(md_path)
+        key = tuple(os.path.normcase(os.path.abspath(str(d))) for d in dirs)
+        inferred_sets.setdefault(key, dirs)
+    if len(inferred_sets) > 1:
+        raise LintConfigError(
+            "E0_AMBIGUOUS_FIGS_DIR",
+            "multiple md files resolve to different figs directories; pass --figs-dir explicitly",
+        )
+    return next(iter(inferred_sets.values()))
+
+
+def _actual_images(dirs: list[Path]) -> set[str]:
+    actual: set[str] = set()
+    for directory in dirs:
+        if directory.is_dir():
+            for path in directory.rglob("*"):
+                if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES:
+                    actual.add(path.name)
+    return actual
+
+
+def _scan_images(text: str, md_path: Path, dirs: list[Path], actual: set[str] | None = None):
+    """Return (missing entries, referenced basenames, actual basenames)."""
+    if actual is None:
+        actual = _actual_images(dirs)
+    base_dirs = [md_path.parent] + list(dirs)
+    missing: list[dict] = []
+    referenced_names: set[str] = set()
+    for _alt, image_path, line in extract_markdown_images(text):
+        ref = image_path.strip()
+        if re.match(r"^[a-zA-Z]+://", ref) or ref.startswith("data:"):
+            continue
+        found = None
+        for base in base_dirs:
+            candidate = base / ref
+            if candidate.is_file():
+                found = candidate
+                break
+        if found is None:
+            missing.append({"line": line, "ref": ref})
+        else:
+            referenced_names.add(found.name)
+    return missing, referenced_names, actual
+
+
+def lint_paths(paths, figs_dir: Path | None = None, scope: str = "full") -> dict:
+    """Lint one or more markdown files; rules 1-9 unless single-file scope.
+
+    In full mode E8 is a two-way consistency check over the union of all input
+    markdown files and the selected figures directory.  In single scope,
+    unreferenced figures become informational entries (``infos``) instead of
+    errors.
+    """
+    if scope not in {"full", "single"}:
+        raise ValueError("scope must be 'full' or 'single'")
+    files = expand_markdown_paths(paths if isinstance(paths, (list, tuple)) else [paths])
+    if not files:
+        raise LintConfigError("E0_NO_INPUT_FILES", "no markdown files found")
+
+    dirs = _resolve_global_image_dirs(files, figs_dir)
+    actual = _actual_images(dirs)
+    reports: list[dict] = []
+    all_referenced_names: set[str] = set()
+
+    for md_path in files:
+        text = md_path.read_text(encoding="utf-8", errors="replace")
+        errs, warns = lint_text(text, md_path, None, image_check=False)
+        missing, referenced_names, _ = _scan_images(text, md_path, dirs, actual)
+        all_referenced_names.update(referenced_names)
+        for item in missing:
+            if len(files) == 1:
+                message = f"referenced image not found: {item['ref']}"
+            else:
+                message = (
+                    f"[{md_path.name}:{item['line']}] referenced image not found: {item['ref']}"
+                )
+            errs.append({"rule": "E8_IMAGE_MISSING", "message": message})
+        reports.append({"file": str(md_path), "errors": errs, "warnings": warns})
+
+    unreferenced = sorted(actual - all_referenced_names)
+    infos: list[dict] = []
+    if scope == "single":
+        infos = [
+            {
+                "rule": "I8_IMAGE_UNREFERENCED_SINGLE",
+                "message": f"image file not referenced in md: {name}",
+            }
+            for name in unreferenced
+        ]
+    elif unreferenced:
+        unreferenced_errors = [
+            {
+                "rule": "E8_IMAGE_UNREFERENCED",
+                "message": f"image file not referenced in md: {name}",
+            }
+            for name in unreferenced
+        ]
+        if len(reports) == 1:
+            # Keep the historical single-file report shape and error location.
+            reports[0]["errors"].extend(unreferenced_errors)
+        else:
+            # Union-level findings do not belong to any one MD file.
+            reports.append({"file": str(dirs[0]), "errors": unreferenced_errors, "warnings": []})
+
     n_err = sum(len(r["errors"]) for r in reports)
     n_warn = sum(len(r["warnings"]) for r in reports)
-    ok = n_err == 0
-    out = {"ok": ok, "files": reports, "errors": n_err, "warnings": n_warn}
+    return {
+        "ok": n_err == 0,
+        "files": reports,
+        "errors": n_err,
+        "warnings": n_warn,
+        "scope": scope,
+        "infos": infos,
+    }
+
+
+def main(argv=None) -> int:
+    # The JSON report is always UTF-8, including on Windows pipes whose
+    # legacy locale encoding cannot represent characters such as U+2212.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("path", nargs="+", help="markdown file(s), director(ies), or glob(s)")
+    ap.add_argument("--figs-dir", default=None, help="figures directory for rule 8")
+    ap.add_argument(
+        "--scope",
+        choices=["full", "single"],
+        default="full",
+        help="full: two-way E8; single: only mark referenced images, report unreferenced as infos",
+    )
+    ap.add_argument("--json", action="store_true", help="(always) print JSON report")
+    args = ap.parse_args(argv)
+    files = expand_markdown_paths(args.path)
+    if not files:
+        if len(args.path) == 1 and not any(ch in args.path[0] for ch in "*?["):
+            p = Path(args.path[0])
+            if not p.exists():
+                print(json.dumps({"ok": False, "error": "INPUT_NOT_FOUND", "path": str(p)}, ensure_ascii=False))
+                return 2
+        print(json.dumps({
+            "ok": False,
+            "error": "E0_NO_INPUT_FILES",
+            "message": "no markdown files found",
+        }, ensure_ascii=False))
+        return 2
+    figs = Path(args.figs_dir) if args.figs_dir else None
+    try:
+        out = lint_paths(files, figs, scope=args.scope)
+    except LintConfigError as error:
+        print(json.dumps({
+            "ok": False,
+            "error": error.code,
+            "message": error.message,
+        }, ensure_ascii=False))
+        return 2
     print(json.dumps(out, ensure_ascii=False, indent=2))
-    return 0 if ok else 1
+    return 0 if out["ok"] else 1
 
 
 if __name__ == "__main__":

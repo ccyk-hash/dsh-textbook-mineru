@@ -2,7 +2,7 @@
  * dsh-textbook-mineru 宿主入口（Cordis 插件）。
  *
  * Phase 3 交付范围（按 Gemini 裁定，避免与 Phase 4 的 selfstudy 重叠）：
- *  - 核心 4 个工具：tb_mineru_extract / tb_fig_postprocess / tb_md_lint / tb_build_deliverable
+ *  - 核心工具：tb_mineru_extract / tb_fig_postprocess / tb_md_lint / tb_archive_unreferenced_figs / tb_build_deliverable / tb_docx_audit
  *  - /textbook 命令（帮助+状态 / books / lint / extract / figs / build）
  *  - ctx.textbookPipeline 服务
  *
@@ -15,7 +15,11 @@ import { registerTools, fail, ok, type ToolDefinitionOptions, type ProgressSink 
 import { runMineruExtract } from "./tools/mineru-extract.js";
 import { runFigPostprocess } from "./tools/fig-process.js";
 import { runMdLint } from "./tools/md-lint.js";
+import { runFigAudit } from "./tools/fig-audit.js";
 import { runBuildDeliverable } from "./tools/build-deliverable.js";
+import { runDocxAudit } from "./tools/docx-audit.js";
+import { runRenderPreview } from "./tools/render-preview.js";
+import { runMergeChapters } from "./tools/merge-chapters.js";
 import { runSyncToSelfstudy, runExportFromSelfstudy } from "./tools/selfstudy-sync.js";
 import { handleTextbookCommand } from "./commands/textbook-cmd.js";
 
@@ -54,8 +58,46 @@ function serviceOrUndefined(scope: any, name: string): any {
   }
 }
 
-/** 构造 4 个核心工具的定义（供注册与测试复用）。 */
+/** 构造核心工具与可选 selfstudy 工具的定义（供注册与测试复用）。 */
 export function buildToolDefinitions(service: TextbookPipelineService): ToolDefinitionOptions[] {
+  const renderTool = (name: string, description: string): ToolDefinitionOptions => ({
+    name,
+    description,
+    parameters: {
+      filePath: {
+        type: "string",
+        description: "输入 .pdf/.docx/.doc 路径（相对路径按当前工作目录解析；与兼容别名 path 二选一）",
+      },
+      path: {
+        type: "string",
+        description: "旧调用方兼容别名；filePath 存在时优先使用 filePath",
+      },
+      outDir: {
+        type: "string",
+        description: "输出根目录；缺省为输入文件父目录，PNG 固定落盘到 <outDir>/_build/render/",
+      },
+      pages: {
+        type: ["array", "string"] as any,
+        items: { type: "integer" },
+        description: '1-based 页码，整数数组如 [1,3,5] 或范围字符串如 "1,3-5"；空/未传表示全部页',
+      },
+      dpi: {
+        type: "integer",
+        description: "渲染 DPI，默认 150，允许范围 [72,600]",
+      },
+    },
+    execute: (args, exec, progress) => {
+      const cwd = typeof exec?.cwd === "string" ? exec.cwd : process.cwd();
+      return runRenderPreview(service, args as any, progress, cwd);
+    },
+    render: (_args, result) => {
+      if (!result.ok) return `[${result.errorCode}] ${result.message}`;
+      const d = result.data as any;
+      const files: string[] = Array.isArray(d?.renderedFiles) ? d.renderedFiles : [];
+      return `预览渲染完成：${files.length} 页 → ${d?.renderDir ?? d?.outDir ?? ""}\n${files.join("\n")}`;
+    },
+  });
+
   return [
     {
       name: "tb_mineru_extract",
@@ -75,7 +117,10 @@ export function buildToolDefinitions(service: TextbookPipelineService): ToolDefi
       render: (_args, result) => {
         const d = result.data as any;
         if (!result.ok) return `[${result.errorCode}] ${result.message}`;
-        return `MinerU 解析完成\n输出目录：${d.outDir}\nmarkdown：${d.markdown ?? "(无)"}\nmanifest：${d.manifest ? "已生成" : "(无)"}`;
+        const warningText = Array.isArray(d.warnings) && d.warnings.length > 0
+          ? `\n${d.warnings.join("\n")}`
+          : "";
+        return `MinerU 解析完成\n输出目录：${d.outDir}\nmarkdown：${d.markdown ?? "(无)"}\nmanifest：${d.manifest ? "已生成" : "(无)"}${warningText}`;
       },
     },
     {
@@ -102,10 +147,24 @@ export function buildToolDefinitions(service: TextbookPipelineService): ToolDefi
     {
       name: "tb_md_lint",
       description:
-        "对中继 Markdown 执行 10 条硬规则预检（YAML frontmatter、节头层级、图片路径可达、公式不能跨行、$ 配对等），返回 ERROR/WARN 明细。",
+        "对一个或多个中继 Markdown 执行硬规则预检（公式/命令/标题/容器/图片双向一致性等）。完整模式对所有 md 与图片目录做联合 E8 一致性检查；single 模式仅检查已引用图片缺失，未引用图片列入顶层 infos 而不报 E8 ERROR。",
       parameters: {
-        path: { type: "string", description: "Markdown 文件或目录路径（相对路径按当前工作目录解析）", required: true },
-        figsDir: { type: "string", description: "图片目录（可选；默认由 linter 推断）" },
+        mdPath: {
+          type: ["string", "array"] as any,
+          items: { type: "string" },
+          description: "Markdown 文件、目录或 glob；可传单个字符串或字符串数组（相对路径按当前工作目录解析）",
+        },
+        path: {
+          type: ["string", "array"] as any,
+          items: { type: "string" },
+          description: "旧调用方兼容别名；mdPath 存在时优先使用 mdPath",
+        },
+        figsDir: { type: "string", description: "图片目录（可选；多文件默认推断冲突时须显式传入）" },
+        scope: {
+          type: "string",
+          enum: ["full", "single"],
+          description: "full（默认）：双向 E8；single：仅校验引用可达，未引用图片只记 INFO",
+        },
       },
       execute: (args, exec, progress) => {
         const cwd = typeof exec?.cwd === "string" ? exec.cwd : process.cwd();
@@ -114,7 +173,65 @@ export function buildToolDefinitions(service: TextbookPipelineService): ToolDefi
       render: (_args, result) => {
         if (!result.ok) return `[${result.errorCode}] ${result.message}`;
         const rep = (result.data as any)?.report ?? {};
-        return `Lint 通过：ERROR 0，WARN ${rep.warnings ?? 0}${Array.isArray(rep.warningsDetail) && rep.warningsDetail.length ? `\n${rep.warningsDetail.slice(0, 10).join("\n")}` : ""}`;
+        const infos = Array.isArray(rep.infos) ? rep.infos : [];
+        const infoText = infos.length
+          ? `\nINFO：\n${infos.slice(0, 10).map((item: any) => typeof item === "string" ? item : `[${item.rule ?? "INFO"}] ${item.message ?? ""}`).join("\n")}${infos.length > 10 ? `\n… 其余 ${infos.length - 10} 条见结构化结果` : ""}`
+          : "";
+        return `Lint 通过：ERROR 0，WARN ${rep.warnings ?? 0}，INFO ${infos.length}${infoText}`;
+      },
+    },
+    {
+      name: "tb_archive_unreferenced_figs",
+      description:
+        "归档图片总目录中未被任何来源 Markdown 引用的图片：默认移入 <figsDir>/../_work/figs-unref；目标同名且内容相同则只删除源冗余副本，不同则按 __dup<timestamp> 改名保留。发现缺失引用或图目录外引用时列出清单并中止物理移动。",
+      parameters: {
+        mdPath: {
+          type: ["string", "array"] as any,
+          items: { type: "string" },
+          description: "来源 Markdown 文件、目录或 glob；可传单个字符串或字符串数组",
+          required: true,
+        },
+        figsDir: {
+          type: "string",
+          description: "唯一的图片总目录（相对路径按当前工作目录解析；必须显式传入）",
+          required: true,
+        },
+        archiveDir: {
+          type: "string",
+          description: "可选归档目录；缺省 <figsDir>/../_work/figs-unref",
+        },
+      },
+      execute: (args, exec, progress) => {
+        const cwd = typeof exec?.cwd === "string" ? exec.cwd : process.cwd();
+        return runFigAudit(service, args as any, progress, cwd);
+      },
+      render: (_args, result) => {
+        const d = result.data as any;
+        if (!result.ok) {
+          if (d && typeof d.abortedReason === "string") {
+            const moved = Array.isArray(d.moved) ? d.moved.length : 0;
+            return `[${result.errorCode}] ${result.message}；已移动 ${moved} 张；清单：${d.archiveDir}`;
+          }
+          return `[${result.errorCode}] ${result.message}`;
+        }
+        return `${result.message}\n未引用 ${d.unusedCount ?? 0} 张；移动 ${d.moved?.length ?? 0} 张；重复副本 ${d.skippedDuplicates?.length ?? 0} 张`;
+      },
+    },
+    {
+      name: "tb_docx_audit",
+      description:
+        "用纯标准库审计 DOCX 的 OMML 空基座（sSup/sSub/sSubSup 的 m:e 无有效文本）、缺字占位符（□/U+FFFD）及字面量波浪线下标残留，返回结构化计数与样本。",
+      parameters: {
+        docxPath: { type: "string", description: "待审计的 DOCX 路径（相对路径按当前工作目录解析）", required: true },
+      },
+      execute: (args, exec, progress) => {
+        const cwd = typeof exec?.cwd === "string" ? exec.cwd : process.cwd();
+        return runDocxAudit(service, args as any, progress, cwd);
+      },
+      render: (_args, result) => {
+        if (!result.ok) return `[${result.errorCode}] ${result.message}`;
+        const d = result.data as any;
+        return `DOCX 审计通过：${d.path}\nsSup/sSub/sSubSup 空基座 0；缺字占位 0；波浪线残留 0`;
       },
     },
     {
@@ -137,6 +254,53 @@ export function buildToolDefinitions(service: TextbookPipelineService): ToolDefi
         if (!result.ok) return `[${result.errorCode}] ${result.message}`;
         const d = result.data as any;
         return `构建完成（target=${d.target}）\n输出目录：${d.outDir}${d.docx ? `\ndocx：${d.docx}` : ""}${d.pdf ? `\npdf：${d.pdf}` : ""}`;
+      },
+    },
+    renderTool(
+      "tb_render_preview",
+      "将 PDF/DOC/DOCX 的指定页渲染为持久化 PNG 预览，固定写入 <outDir>/_build/render/p{page:03d}_dpi{dpi}.png；渲染结束即释放 PDF 文件锁，并返回 renderedFiles 字符串路径数组及 renderedPages 元数据。",
+    ),
+    renderTool(
+      "document_render",
+      "tb_render_preview 的兼容别名：将 PDF/DOC/DOCX 的指定页渲染为持久化 PNG 预览并返回 renderedFiles。",
+    ),
+    {
+      name: "tb_merge_chapters",
+      description:
+        "按顺序合并教材分片 Markdown：剥离且仅剥离 :::note 本批覆盖 元数据块，默认严格校验 H1 章 / H2 节 / H3 小节 / H4 条目编号连续性，冲突时输出行号报告并阻断且不写半成品；显式 renumber=true 时按父级作用域从 1 顺延重写编号。",
+      parameters: {
+        inputs: {
+          type: "array",
+          items: { type: "string" },
+          description: "按合并顺序排列的批次 Markdown 路径数组",
+          required: true,
+        },
+        outputPath: {
+          type: "string",
+          description: "合订输出 Markdown 路径（不得覆盖任何输入）",
+          required: true,
+        },
+        renumber: {
+          type: "boolean",
+          description: "默认 false：冲突即阻断；true：显式允许按父级作用域顺延重编号",
+        },
+      },
+      execute: (args, exec, progress) => {
+        const cwd = typeof exec?.cwd === "string" ? exec.cwd : process.cwd();
+        return runMergeChapters(service, args as any, progress, cwd);
+      },
+      render: (_args, result) => {
+        if (!result.ok) {
+          const conflicts = Array.isArray((result.data as any)?.conflicts)
+            ? (result.data as any).conflicts
+            : [];
+          const lines = conflicts
+            .slice(0, 12)
+            .map((item: any) => `行 ${item.line}｜${item.level}｜${item.kind}：期望 ${item.expected}，实际 ${item.actual}｜${item.heading}`);
+          return `[${result.errorCode}] ${result.message}${lines.length ? `\n${lines.join("\n")}` : ""}`;
+        }
+        const d = result.data as any;
+        return `章节合并完成：${d.mergedFiles} 个分片 → ${d.outputPath}\n剥离本批覆盖 note ${d.strippedNoteBlocks} 个；重编号 ${(d.renumbered ?? []).length} 处`;
       },
     },
     ...(service.config.selfstudy.enabled
@@ -197,7 +361,7 @@ export function buildToolDefinitions(service: TextbookPipelineService): ToolDefi
   ];
 }
 
-/** 注册 4 个核心工具（工具注入 scope）。异常只记日志，不让宿主起不来。 */
+/** 注册工具（工具注入 scope）。异常只记日志，不让宿主起不来。 */
 function mountTools(scope: any, service: TextbookPipelineService): void {
   try {
     const defs = buildToolDefinitions(service);

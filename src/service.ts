@@ -64,10 +64,11 @@ export function spawnCapture(
   options: {
     timeoutMs?: number;
     cwd?: string;
+    env?: NodeJS.ProcessEnv;
     onLine?: (line: string, stream: "stdout" | "stderr") => void;
   } = {},
 ): Promise<RunResult> {
-  const { timeoutMs, cwd, onLine } = options;
+  const { timeoutMs, cwd, env, onLine } = options;
   return new Promise<RunResult>((resolvePromise) => {
     let stdout = "";
     let stderr = "";
@@ -79,7 +80,7 @@ export function spawnCapture(
     try {
       child = spawn(command, args, {
         cwd,
-        env: childEnv(),
+        env: { ...childEnv(), ...env },
         windowsHide: true,
         shell: false,
         stdio: ["ignore", "pipe", "pipe"],
@@ -216,9 +217,13 @@ export class TextbookPipelineService {
   async runPython(scriptName: string, args: string[], options: Partial<RunPythonOptions> = {}): Promise<{ result: RunResult; json: unknown; events: unknown[] }> {
     const script = options.script || pythonScript(scriptName);
     const events: unknown[] = [];
+    const mplEnv: NodeJS.ProcessEnv = {};
+    if (this.config.mplPython) mplEnv.TB_MPL_PYTHON = this.config.mplPython;
+    if (this.config.mplWheelDir) mplEnv.TB_MPL_WHEEL_DIR = this.config.mplWheelDir;
     const result = await spawnCapture(this.config.pythonExe, [script, ...args], {
       timeoutMs: options.timeoutMs,
       cwd: options.cwd ?? pluginRootDir(),
+      env: mplEnv,
       onLine: (line, stream) => {
         if (stream !== "stdout") return;
         let parsed: unknown;

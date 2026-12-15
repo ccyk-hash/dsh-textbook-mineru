@@ -23,11 +23,14 @@ import re
 import shutil
 import subprocess
 import sys
-import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from textbook_mineru import HARD_OMML_KEYS, audit_docx_with_legacy
 
 DEFAULT_CONFIG = {
     "pythonExe": sys.executable,
@@ -38,12 +41,6 @@ DEFAULT_CONFIG = {
     "buildHtmlDir": "_build",
     "imgMaxWidth": None,
 }
-
-Ns = {
-    "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
-    "m": "http://schemas.openxmlformats.org/officeDocument/2006/math",
-}
-
 
 # ----------------------------------------------------------------- 基础工具
 def log(msg):
@@ -157,34 +154,58 @@ def run_tool(cfg, name, args, timeout=300):
 
 # ----------------------------------------------------------------- 验收
 def omml_audit(docx_path):
-    """lxml 审计 document.xml：rad 空节点、sSup/sSub 空基底、非法字符、PAGEREF 数。"""
-    from lxml import etree
-    res = {"rad": 0, "rad_bad_e": 0, "ssup": 0, "ssup_bad_e": 0,
-           "ssub": 0, "ssub_bad_e": 0, "diaeresis": 0, "dotabove": 0,
-           "ctrl": 0, "p ageref": 0, "p_ageref": 0, "omath": 0}
-    with zipfile.ZipFile(docx_path) as z:
-        xml = z.read("word/document.xml")
-    root = etree.fromstring(xml)
-    for rad in root.iter("{%s}rad" % Ns["m"]):
-        res["rad"] += 1
-        e = rad.find("{%s}e" % Ns["m"])
-        if e is None or len(e) == 0:
-            res["rad_bad_e"] += 1
-    for tag, key in (("sSup", "ssup"), ("sSub", "ssub")):
-        for node in root.iter("{%s}%s" % (Ns["m"], tag)):
-            res[key] += 1
-            e = node.find("{%s}e" % Ns["m"])
-            if e is None or (len(e) == 0 and not (e.text or "").strip()):
-                res[key + "_bad_e"] += 1
-    for node in root.iter("{%s}oMath" % Ns["m"]):
-        res["omath"] += 1
-    text = xml.decode("utf-8", "replace")
-    res["diaeresis"] = text.count("\u00a8")
-    res["dotabove"] = text.count("\u02d9")
-    res["ctrl"] = len(re.findall(r"[\x00-\x08]", text))
-    res["p_ageref"] = len(re.findall(r"PAGEREF", text))
-    res.pop("p ageref", None)
-    return res
+    """共享审计入口：旧兼容字段 + 空基座/缺字/波浪线残留新字段。"""
+    return audit_docx_with_legacy(docx_path)
+
+
+_LEGACY_HARD_KEYS = ("rad_bad_e", "ssup_bad_e", "ssub_bad_e", "diaeresis", "dotabove", "ctrl")
+_AUDIT_ROW_LABELS = {
+    "sSup_empty_base": "m:sSup 空 m:e",
+    "sSub_empty_base": "m:sSub 空 m:e",
+    "sSubSup_empty_base": "m:sSubSup 空 m:e",
+    "missing_glyph_box": "缺字占位符（□/U+FFFD）",
+    "literal_tilde_sub": "w:t 字面量 ~下标~ 残留",
+}
+
+
+def merge_audit_into_accept(acc, jpath, audit):
+    """把新审计字段并入外部 accept.py 的 JSON，保留其旧字段并同步 fail。"""
+    if not isinstance(acc, dict):
+        return acc
+    omml = acc.get("omml")
+    if not isinstance(omml, dict):
+        omml = {}
+        acc["omml"] = omml
+    for key in HARD_OMML_KEYS:
+        omml[key] = audit[key]
+    omml["samples"] = list(audit.get("samples", []))
+
+    measured = acc.get("measured")
+    if isinstance(measured, dict):
+        for key in HARD_OMML_KEYS:
+            measured[key] = audit[key]
+
+    rows = acc.get("rows")
+    if not isinstance(rows, list):
+        rows = []
+        acc["rows"] = rows
+    old_fail = acc.get("fail", 0)
+    if not isinstance(old_fail, int) or isinstance(old_fail, bool):
+        old_fail = 0
+    new_fail = 0
+    for key in HARD_OMML_KEYS:
+        got = int(audit[key])
+        passed = got == 0
+        rows.append(["⑦DOCX审计", _AUDIT_ROW_LABELS[key], got, 0, passed])
+        if not passed:
+            new_fail += 1
+    acc["fail"] = old_fail + new_fail
+
+    if jpath is not None:
+        p = Path(jpath)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(acc, ensure_ascii=False, indent=2), encoding="utf-8")
+    return acc
 
 
 def pdf_overflow(pdf_path, limit_pt=60.0):
@@ -447,19 +468,22 @@ def main(argv=None):
         if docx_path.is_file():
             # Step 6.5 验收
             acc = accept_check(cfg, rep.get("html", ""), docx_path, out_dir, a.skip_com)
-            rep["accept"] = {"fail": (acc or {}).get("fail")} if acc else None
+            audit = omml_audit(docx_path)
+            rep["omml_audit"] = audit
+            if acc is not None:
+                jpath = Path(out_dir) / "_build" / (docx_path.stem + ".accept.json")
+                acc = merge_audit_into_accept(acc, jpath, audit)
+            rep["accept"] = {"fail": acc.get("fail")} if acc else None
             if acc and acc.get("fail"):
                 rep["errors"].append("accept 六连验收 FAIL %d 项" % acc["fail"])
                 ok = False
-            audit = omml_audit(docx_path)
-            rep["omml_audit"] = audit
-            for k in ("rad_bad_e", "ssup_bad_e", "ssub_bad_e", "diaeresis", "dotabove", "ctrl"):
+            for k in _LEGACY_HARD_KEYS + tuple(HARD_OMML_KEYS):
                 if audit.get(k):
                     rep["errors"].append("OMML 审计 %s=%d（要求 0）" % (k, audit[k]))
                     ok = False
             if is_col and audit.get("p_ageref", 0) <= 0:
                 rep["warnings"].append("合集模式 PAGEREF=0（目录域可能未更新）")
-            rep["steps"].append("accept + lxml OMML 审计")
+            rep["steps"].append("accept + stdlib OMML/缺字审计")
             if a.target in ("pdf-from-docx", "all"):
                 if make_pdf_from_docx(cfg, rep, docx_path, out_dir, a.skip_com):
                     hits = pdf_overflow(rep["pdf"])

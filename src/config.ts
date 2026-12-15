@@ -23,6 +23,10 @@ export interface SelfstudyConfig {
 export interface TextbookPipelineConfig {
   /** Python 解释器（default venv），用于运行 python/*.py */
   pythonExe: string;
+  /** 可选：显式锁定 Matplotlib 路由解释器，对应 TB_MPL_PYTHON */
+  mplPython?: string;
+  /** 可选：Matplotlib 离线 wheel 目录，对应 TB_MPL_WHEEL_DIR */
+  mplWheelDir?: string;
   /** MinerU 可执行文件路径；若自定义则优先于 mineruKit */
   mineruExe: string;
   mineruHome: string;
@@ -94,6 +98,10 @@ function pickBoolean(value: unknown, fallback: boolean): boolean {
   return typeof value === "boolean" ? value : fallback;
 }
 
+function pickOptionalString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+}
+
 /**
  * 合并用户配置（来自 Cordis config）与默认值，返回完整有效配置。
  */
@@ -102,8 +110,12 @@ export function resolveConfig(raw: unknown): TextbookPipelineConfig {
   const rawSelf = (input.selfstudy && typeof input.selfstudy === "object"
     ? input.selfstudy
     : {}) as Record<string, unknown>;
+  const mplPython = pickOptionalString(input.mplPython);
+  const mplWheelDir = pickOptionalString(input.mplWheelDir);
   return {
     pythonExe: pickString(input.pythonExe, DEFAULT_CONFIG.pythonExe),
+    ...(mplPython ? { mplPython } : {}),
+    ...(mplWheelDir ? { mplWheelDir } : {}),
     mineruExe: pickString(input.mineruExe, DEFAULT_CONFIG.mineruExe),
     mineruHome: pickString(input.mineruHome, DEFAULT_CONFIG.mineruHome),
     mineruTier: pickString(input.mineruTier, DEFAULT_CONFIG.mineruTier),
@@ -138,6 +150,8 @@ export const Config = {
   description: "dsh-textbook-mineru 配置",
   properties: {
     pythonExe: { type: "string" },
+    mplPython: { type: "string" },
+    mplWheelDir: { type: "string" },
     mineruExe: { type: "string" },
     mineruHome: { type: "string" },
     mineruTier: { type: "string" },

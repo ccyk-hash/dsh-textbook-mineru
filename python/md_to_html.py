@@ -26,7 +26,11 @@ Markdown subset handled:
   | a | b |        Markdown tables (no colspan/rowspan)
   - item           unordered lists;  1. item ordered lists
   > quote          blockquote
-  ![alt](path)     images (relative src recomputed against the HTML dir)
+  ![alt](path)     images (relative src recomputed against the HTML dir).
+                   In source Markdown, chemical formulas and sub/superscripts
+                   must use inline LaTeX ($...$); Pandoc forms such as H~2~O
+                   or k~-1~ are not supported. The linter emits
+                   W12_UNSUPPORTED_SUB_SUP as a warning.
   ```rx ... ```    -> <pre class="rx"> (reaction block)
   ```lang ... ```  -> <pre>
   <!-- noindent --> -> following paragraph gets class="noindent"
