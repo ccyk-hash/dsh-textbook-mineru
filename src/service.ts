@@ -217,13 +217,15 @@ export class TextbookPipelineService {
   async runPython(scriptName: string, args: string[], options: Partial<RunPythonOptions> = {}): Promise<{ result: RunResult; json: unknown; events: unknown[] }> {
     const script = options.script || pythonScript(scriptName);
     const events: unknown[] = [];
-    const mplEnv: NodeJS.ProcessEnv = {};
-    if (this.config.mplPython) mplEnv.TB_MPL_PYTHON = this.config.mplPython;
-    if (this.config.mplWheelDir) mplEnv.TB_MPL_WHEEL_DIR = this.config.mplWheelDir;
+    const extraEnv: NodeJS.ProcessEnv = {};
+    if (this.config.mplPython) extraEnv.TB_MPL_PYTHON = this.config.mplPython;
+    if (this.config.mplWheelDir) extraEnv.TB_MPL_WHEEL_DIR = this.config.mplWheelDir;
+    if (this.config.tocOcrPython) extraEnv.TB_TOC_PYTHON = this.config.tocOcrPython;
+    if (this.config.tocCacheDir) extraEnv.TB_TOC_CACHE_DIR = this.config.tocCacheDir;
     const result = await spawnCapture(this.config.pythonExe, [script, ...args], {
       timeoutMs: options.timeoutMs,
       cwd: options.cwd ?? pluginRootDir(),
-      env: mplEnv,
+      env: extraEnv,
       onLine: (line, stream) => {
         if (stream !== "stdout") return;
         let parsed: unknown;
@@ -253,7 +255,12 @@ export class TextbookPipelineService {
       const message = typeof rec.message === "string"
         ? rec.message
         : (result.stderr.trim() || result.stdout.trim() || `进程退出码 ${result.code}`).slice(0, 800);
-      throw new PipelineError(code, message, { returncode: result.code, stdout: result.stdout.slice(-2000), stderr: result.stderr.slice(-2000) });
+      throw new PipelineError(code, message, {
+        returncode: result.code,
+        stdout: result.stdout.slice(-2000),
+        stderr: result.stderr.slice(-2000),
+        ...(json !== undefined ? { json } : {}),
+      });
     }
     return { result, json, events };
   }

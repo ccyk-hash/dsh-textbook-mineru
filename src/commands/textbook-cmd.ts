@@ -4,6 +4,7 @@
  * 子命令（由 Gemini 裁定认可）：
  *   /textbook                        帮助与状态
  *   /textbook books                  列出内置教材注册表
+ *   /textbook toc <bookId> [--chapter N] [--verify-offset] [--force] [--engine MODE]
  *   /textbook lint <md> [--figs-dir DIR]
  *   /textbook extract <bookId> <start> <end> [--out DIR] [--next-title T] [--no-crops]
  *   /textbook figs <src> <outDir> [--width-cm N] [--thr N] [--montage]
@@ -14,6 +15,7 @@ import { join } from "node:path";
 import { pluginSubdir } from "../config.js";
 import type { TextbookPipelineService } from "../service.js";
 import { runMineruExtract } from "../tools/mineru-extract.js";
+import { runTocProbe, formatTocProbeResult } from "../tools/toc-probe.js";
 import { runFigPostprocess } from "../tools/fig-process.js";
 import { runMdLint } from "../tools/md-lint.js";
 import { runBuildDeliverable } from "../tools/build-deliverable.js";
@@ -55,6 +57,13 @@ function takeFlag(tokens: string[], name: string): { value?: string; present: bo
   return { value, present: true };
 }
 
+function takeSwitch(tokens: string[], name: string): boolean {
+  const idx = tokens.indexOf(name);
+  if (idx < 0) return false;
+  tokens.splice(idx, 1);
+  return true;
+}
+
 function readBooks(): Record<string, any> {
   const p = pluginSubdir("config", "books.default.json");
   if (!existsSync(p)) return {};
@@ -75,6 +84,7 @@ function helpText(service: TextbookPipelineService): string {
     "用法：",
     "  /textbook                                       显示帮助与状态",
     "  /textbook books                                 列出内置教材注册表",
+    "  /textbook toc <bookId> [--chapter N] [--verify-offset] [--force] [--engine MODE]  探查目录与页码范围",
     "  /textbook lint <md> [--figs-dir DIR]            Markdown 硬规则预检",
     "  /textbook extract <bookId> <start> <end> [--out DIR] [--next-title T] [--no-crops]",
     "  /textbook figs <src> <outDir> [--width-cm N] [--thr N] [--montage]",
@@ -120,6 +130,41 @@ export async function handleTextbookCommand(
         return `  ${id} — ${b.title ?? ""} (subjectId=${b.subjectId ?? "?"}, offset=+${offset})`;
       });
       return { kind: "success", text: rows.length > 0 ? rows.join("\n") : "未找到内置教材注册表" };
+    }
+
+    if (sub === "toc") {
+      const chapter = takeFlag(tokens, "--chapter");
+      const engine = takeFlag(tokens, "--engine");
+      const verifyOffset = takeSwitch(tokens, "--verify-offset");
+      const force = takeSwitch(tokens, "--force");
+      if (chapter.present && (chapter.value === undefined || chapter.value.startsWith("--") || !chapter.value.trim())) {
+        return { kind: "error", text: "--chapter 缺少章节号" };
+      }
+      if (engine.present && (engine.value === undefined || engine.value.startsWith("--") || !engine.value.trim())) {
+        return { kind: "error", text: "--engine 缺少引擎模式" };
+      }
+      const unknown = tokens.find((token) => token.startsWith("-"));
+      if (unknown) return { kind: "error", text: `未知参数：${unknown}` };
+      const [bookId, ...extra] = tokens;
+      if (!bookId || extra.length > 0) {
+        return { kind: "error", text: "用法：/textbook toc <bookId> [--chapter N] [--verify-offset] [--force] [--engine MODE]" };
+      }
+      let normalizedEngine: "auto" | "bookmark" | "text" | "rapidocr" | undefined;
+      if (engine.present) {
+        const value = engine.value!.trim().toLowerCase();
+        if (!["auto", "bookmark", "text", "rapidocr"].includes(value)) {
+          return { kind: "error", text: "--engine 仅支持 auto、bookmark、text、rapidocr" };
+        }
+        normalizedEngine = value as "auto" | "bookmark" | "text" | "rapidocr";
+      }
+      const res = await runTocProbe(service, {
+        bookId,
+        chapter: chapter.present ? chapter.value!.trim() : undefined,
+        engine: normalizedEngine,
+        verifyOffset,
+        force,
+      }, progress, cwd);
+      return { kind: res.ok ? "success" : "error", text: formatTocProbeResult(res) };
     }
 
     if (sub === "lint") {

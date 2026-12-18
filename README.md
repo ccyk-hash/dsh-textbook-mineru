@@ -8,6 +8,7 @@ DeepSeek Harness 教材精讲与 MinerU 自动化插件：以 **Markdown 作为�
 - DeepSeek Harness `>=0.1.5-rc.3 <0.4.0-0`（兼容 `0.2.0-rc5` 与 `0.3.0`）
 - Python 3（建议独立 venv，需安装 `mineru-kit`、`pymupdf`、`pyyaml`、`pillow` 等管线依赖；Word 路线还需 `python-docx`、`beautifulsoup4`、`lxml`、`latex2mathml`、`mathml2omml`，缺少后两项时公式会降级为 Unicode 文本并被验收判为失败）
 - 可选：ChemDraw 自动化 CLI、XeLaTeX、Microsoft Word（COM 导出 PDF）、`html2docx` 技能脚本
+- 可选目录 OCR：`rapidocr_onnxruntime`（或新版 `rapidocr` 包名）+ `onnxruntime`，仅扫描版教材目录探查需要；未安装不影响插件加载、文本层/书签探查或既有工具。安装到实际执行探查的 Python 环境（例如经腾讯云镜像安装 `rapidocr_onnxruntime onnxruntime`）；本插件不自动安装依赖
 - DOCX 验收以内置 OMML/缺字审计为权威阻断项；外部 `accept.py` 仅在有旧工具环境时提供附加探针，缺失不单独作为交付失败依据
 
 ## 安装
@@ -41,10 +42,13 @@ selfstudy:
   apiCookie: ""   # 或 apiToken
 ```
 
+可选的目录探查配置项与上面的 `config` 同级：`tocOcrPython`、`tocCacheDir`。二者分别经 `TB_TOC_PYTHON`、`TB_TOC_CACHE_DIR` 透传给 Python 子进程；缓存目录缺省为 `<outputDir>/toc`，探查命令实际由 `pythonExe` 指定的解释器执行。
+
 ## 工具（`tb_*`）
 
 | 工具 | 作用 |
 | --- | --- |
+| `tb_probe_toc` | **先探查目录与章节页码**：按书签/PageLabels → 文本层 → 本地 RapidOCR（最后回退）探查目录、章区间、偏移和 `chapterOverrides` 候选，不调用 MinerU、无 API 费用；未知页码范围先调用它，再定精准抽取范围 |
 | `tb_mineru_extract` | 按教材映射（`config/books.default.json`）对指定印刷页范围运行 MinerU，输出 Markdown / 中间 JSON / 图片 / 裁剪校验图；结果带 `detectedNextChapter` 与写作截断 `warnings` |
 | `tb_render_preview`（别名 `document_render`） | 将 PDF / DOC / DOCX 指定页渲染为持久化 PNG（默认 150 DPI，范围 72–600），断言目录句柄已释放 |
 | `tb_merge_chapters` | 按顺序合并教材分片 Markdown；默认严格校验标题编号连续性，冲突阻断且不写半成品；显式 `renumber: true` 才重编号 |
@@ -61,6 +65,7 @@ selfstudy:
 /textbook help
 /textbook books
 /textbook lint <md>
+/textbook toc <book-id> [--chapter N] [--verify-offset] [--force] [--engine auto|bookmark|text|rapidocr]
 /textbook extract <book-id> <start-print> <end-print> [--no-rotate-check]
 /textbook figs <dir> [--montage]
 /textbook build <md> [docx|pdf-from-docx|pdf-xelatex|all] [--out DIR] [--skip-com]
@@ -91,6 +96,10 @@ python python/textbook_mineru/merge_chapters.py ./part1.md ./part2.md -o ./tmp_t
 # Matplotlib 中文解释器路由（核心在插件 python/textbook_mineru/mpl_runner.py；
 # 工作区薄封装 tools/mpl_runner.py 复用同一实现，不复制核心逻辑）
 python python/textbook_mineru/mpl_runner.py --resolve-only --json
+
+# 目录与页码探查（不调用 MinerU；先让 PYTHONPATH 指向插件 python/ 目录）
+python -m textbook_mineru.toc_probe --book-id organic_7th --verify-offset --json
+# 也可直接指定 pdf；默认按 PDF 指纹缓存，加 --force 强制重新探查；OCR 依赖见“环境要求”
 
 # 长章节进度账本（纯标准库、原子写回；--json 输出保证 ASCII JSON）
 # 先让 PYTHONPATH 指向插件 python/ 目录；以下路径相对任务目录

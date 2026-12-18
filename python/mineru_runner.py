@@ -97,13 +97,91 @@ def resolve_pdf(book: dict[str, Any], textbook_dir: Path) -> Path:
     raise FileNotFoundError(f"PDF not found for book: exact={exact!r} glob={glob_pat!r} dir={textbook_dir}")
 
 
-def page_offset(book: dict[str, Any], print_page: int) -> int:
-    """PDF page = print page + offset; chapterOverrides keyed by chapter number."""
+def page_offset(book: dict[str, Any], chapter: str | int | None = None) -> int:
+    """PDF page = print page + offset; chapterOverrides keyed by chapter number.
+
+    Legacy two-argument calls still return the default unless their second
+    argument matches a configured chapter key.
+    """
     offset = int(book.get("pdfPageOffset", 0))
     overrides = book.get("chapterOverrides") or {}
-    # chapterOverrides maps chapter number -> offset; chapter is not known per page,
-    # so the caller may pass an explicit offset through --pdf-offset.
+    if chapter is not None:
+        key = str(chapter).strip()
+        if key in overrides:
+            return int(overrides[key])
     return offset
+
+
+def _toc_cache_candidates(out_dir: Path, book_id: str, explicit: str | None) -> list[Path]:
+    """Return the single explicit target, or all ordered auto-discovery candidates."""
+    filename = f"{book_id}.toc.json"
+    if explicit is not None:
+        p = Path(explicit)
+        return [p / filename if p.is_dir() else p]
+    candidates: list[Path] = []
+    env_dir = os.environ.get("TB_TOC_CACHE_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir) / filename)
+    candidates.extend([out_dir.parent / "toc" / filename, out_dir / "toc" / filename])
+    return candidates
+
+
+def _load_runner_toc_cache(cache_path: Path, pdf_path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate a TOC cache against the live PDF without making cache use mandatory."""
+    try:
+        from textbook_mineru.toc_probe import compute_pdf_fingerprint, load_toc_cache
+
+        expected = compute_pdf_fingerprint(pdf_path)
+        cached = load_toc_cache(cache_path, expected)
+        return (cached, None) if cached is not None else (None, "invalid_schema_or_fingerprint")
+    except Exception as exc:
+        return None, f"cache_validation_error: {type(exc).__name__}"
+
+
+def _cached_chapter_range(cache: dict[str, Any], chapter: str | int) -> tuple[tuple[int, int] | None, str | None]:
+    """Select the first exact chapter entry and require a complete print range."""
+    key = str(chapter).strip()
+    matches = [e for e in cache.get("entries", [])
+               if isinstance(e, dict) and e.get("kind") == "chapter"
+               and e.get("number") is not None and str(e.get("number")).strip() == key]
+    if not matches:
+        return None, "CHAPTER_NOT_FOUND"
+    if len(matches) > 1:
+        log({"event": "warning", "code": "DUPLICATE_CACHED_CHAPTER", "chapter": key, "count": len(matches)})
+    entry = matches[0]
+    start, end = entry.get("printPage"), entry.get("endPrintPage")
+    valid = all(isinstance(v, int) and not isinstance(v, bool) for v in (start, end))
+    if not valid or start > end:
+        return None, "INCOMPLETE_CHAPTER_RANGE"
+    return (start, end), None
+
+
+def _effective_pdf_offset(book: dict[str, Any], chapter: str | int | None,
+                          cache: dict[str, Any] | None, explicit: int | None) -> int:
+    """Layered offset precedence agreed with Gemini: explicit > registry > cache > 0."""
+    if explicit is not None:
+        return int(explicit)
+    key = None if chapter is None else str(chapter).strip()
+    registry_overrides = book.get("chapterOverrides") or {}
+    if key is not None and key in registry_overrides:
+        return page_offset(book, key)
+    if cache is not None and key is not None:
+        cache_overrides = cache.get("chapterOverrides") or {}
+        if isinstance(cache_overrides, dict):
+            # Exact key first, then walk up the hierarchy: 6.1.2 -> 6.1 -> 6.
+            parts = key.split(".")
+            for end in range(len(parts), 0, -1):
+                candidate = ".".join(parts[:end])
+                value = cache_overrides.get(candidate)
+                if isinstance(value, int) and not isinstance(value, bool):
+                    return value
+    if "pdfPageOffset" in book:
+        return page_offset(book)
+    if cache is not None:
+        cached_default = cache.get("pdfPageOffset")
+        if isinstance(cached_default, int) and not isinstance(cached_default, bool):
+            return cached_default
+    return 0
 
 
 def text_of_block(block: dict[str, Any]) -> str:
@@ -529,8 +607,8 @@ def unpack_zip(zip_path: Path, extract_dir: Path) -> None:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--book-id", required=True)
-    ap.add_argument("--start-print", type=int, required=True)
-    ap.add_argument("--end-print", type=int, required=True)
+    ap.add_argument("--start-print", type=int, default=None)
+    ap.add_argument("--end-print", type=int, default=None)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--books", default=str(DEFAULT_BOOKS))
     ap.add_argument("--textbook-dir", default=r"D:\workbuddy\教材")
@@ -541,6 +619,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--verify-crops", action="store_true", default=True)
     ap.add_argument("--no-verify-crops", dest="verify_crops", action="store_false")
     ap.add_argument("--max-pages", type=int, default=MAX_SLICE_PAGES)
+    ap.add_argument("--chapter", default=None)
+    ap.add_argument("--pdf-offset", type=int, default=None)
+    ap.add_argument("--toc-cache", default=None)
     args = ap.parse_args(argv)
 
     out_dir = Path(args.out_dir).resolve()
@@ -549,8 +630,14 @@ def main(argv: list[str] | None = None) -> int:
         log({"event": "error", "code": "UNKNOWN_BOOK", "book_id": args.book_id})
         return 2
     book = books[args.book_id]
-    if args.start_print > args.end_print:
+    if (args.start_print is None) != (args.end_print is None):
         log({"event": "error", "code": "BAD_RANGE", "start": args.start_print, "end": args.end_print})
+        return 2
+    if args.start_print is not None and args.start_print > args.end_print:
+        log({"event": "error", "code": "BAD_RANGE", "start": args.start_print, "end": args.end_print})
+        return 2
+    if args.start_print is None and not args.chapter:
+        log({"event": "error", "code": "MISSING_RANGE"})
         return 2
 
     try:
@@ -559,7 +646,28 @@ def main(argv: list[str] | None = None) -> int:
         log({"event": "error", "code": "PDF_NOT_FOUND", "message": str(exc)})
         return 2
 
-    offset = int(book.get("pdfPageOffset", 0))
+    toc_cache: dict[str, Any] | None = None
+    for cache_path in _toc_cache_candidates(out_dir, args.book_id, args.toc_cache):
+        if not cache_path.is_file():
+            continue
+        loaded, reason = _load_runner_toc_cache(cache_path, pdf_path)
+        if loaded is not None:
+            toc_cache = loaded
+            break
+        log({"event": "toc_cache_ignored", "reason": reason, "path": str(cache_path)})
+
+    start_print, end_print = args.start_print, args.end_print
+    if start_print is None:
+        if toc_cache is None:
+            log({"event": "error", "code": "TOC_CACHE_NOT_FOUND", "chapter": args.chapter})
+            return 2
+        chapter_range, cache_error = _cached_chapter_range(toc_cache, args.chapter)
+        if cache_error is not None:
+            log({"event": "error", "code": cache_error, "chapter": args.chapter})
+            return 2
+        start_print, end_print = chapter_range
+    args.start_print, args.end_print = start_print, end_print
+    offset = _effective_pdf_offset(book, args.chapter, toc_cache, args.pdf_offset)
     start_pdf = args.start_print + offset    # 1-based absolute PDF page
     end_pdf = args.end_print + offset
     # one extra buffer page (<=50 total)
@@ -571,7 +679,8 @@ def main(argv: list[str] | None = None) -> int:
 
     log({"event": "start", "book_id": args.book_id, "pdf": str(pdf_path),
          "print": [args.start_print, args.end_print], "pdf_pages": [start_pdf, end_pdf],
-         "offset": offset, "buffer_page": buffer_page, "has_text_layer": bool(book.get("hasTextLayer"))})
+         "offset": offset, "chapter": args.chapter, "buffer_page": buffer_page,
+         "has_text_layer": bool(book.get("hasTextLayer"))})
 
     # Digital PDFs with a text layer are extracted directly from the text layer.
     if book.get("hasTextLayer") and fitz is not None:
@@ -592,6 +701,7 @@ def main(argv: list[str] | None = None) -> int:
                 (out_dir / "content_list.json").write_text("[]", encoding="utf-8")
                 manifest = {"bookId": args.book_id, "startPrint": args.start_print,
                             "endPrint": args.end_print, "pdfPages": [start_pdf, end_pdf],
+                            "chapter": args.chapter, "effectivePdfOffset": offset,
                             "source": "text_layer", "truncatedByNextSection": False,
                             "detectedNextChapter": detect_next_chapter(md, []),
                             "verifyCrops": []}
@@ -683,6 +793,8 @@ def main(argv: list[str] | None = None) -> int:
             "startPrint": args.start_print,
             "endPrint": args.end_print,
             "pdfPages": [start_pdf, end_pdf],
+            "chapter": args.chapter,
+            "effectivePdfOffset": offset,
             "bufferPage": buffer_page,
             "pageIdxBase": 1,
             "truncatedByNextSection": truncated,

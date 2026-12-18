@@ -7,6 +7,7 @@ __all__ = [
     "audit_docx_with_legacy",
     "archive_unreferenced_figs",
     "state_tracker",
+    "toc_probe",
 ]
 
 
@@ -18,6 +19,10 @@ def __getattr__(name):
         from importlib import import_module
 
         return import_module(".state_tracker", __name__)
+    if name == "toc_probe":
+        from importlib import import_module
+
+        return import_module(".toc_probe", __name__)
     if name in __all__:
         from . import docx_audit
         return getattr(docx_audit, name)

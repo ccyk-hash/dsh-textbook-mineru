@@ -13,6 +13,7 @@ import { resolveConfig, type TextbookPipelineConfig } from "./config.js";
 import { TextbookPipelineService } from "./service.js";
 import { registerTools, fail, ok, type ToolDefinitionOptions, type ProgressSink } from "./adapters/tools-compat.js";
 import { runMineruExtract } from "./tools/mineru-extract.js";
+import { runTocProbe, formatTocProbeResult } from "./tools/toc-probe.js";
 import { runFigPostprocess } from "./tools/fig-process.js";
 import { runMdLint } from "./tools/md-lint.js";
 import { runFigAudit } from "./tools/fig-audit.js";
@@ -99,6 +100,36 @@ export function buildToolDefinitions(service: TextbookPipelineService): ToolDefi
   });
 
   return [
+    {
+      name: "tb_probe_toc",
+      description:
+        "在调用 tb_mineru_extract 之前，优先使用本工具以零费用、秒级速度探查教材章节与印刷页/PDF 页码范围（自动依次尝试缓存、PDF 书签/PageLabels、文本层、目录页轻量本地 RapidOCR）。不调用 MinerU；二选一传 bookId 或 pdfPath。",
+      parameters: {
+        bookId: {
+          type: "string",
+          description: "教材 id（见 /textbook books）；与 pdfPath 二选一；同传时以 pdfPath 为准并保留 bookId 读取注册表偏移",
+        },
+        pdfPath: {
+          type: "string",
+          description: "PDF 路径（相对路径按当前工作目录解析）；与 bookId 二选一；同传时以 pdfPath 为准并保留 bookId 读取注册表偏移",
+        },
+        chapter: { type: "string", description: "章节号（可选，如 5 或 5.1），返回闭区间 startPrint/endPrint 与 startPdf/endPdf" },
+        engine: {
+          type: "string",
+          enum: ["auto", "bookmark", "text", "rapidocr"],
+          description: "探查引擎（默认 auto：依次尝试书签/PageLabels、文本层、本地 RapidOCR）",
+        },
+        maxFrontPages: { type: "integer", minimum: 1, maximum: 200, description: "最多探查前部页数（默认 25，范围 1–200）" },
+        dpi: { type: "integer", minimum: 100, maximum: 300, description: "OCR 渲染 DPI（默认 150，范围 100–300）" },
+        verifyOffset: { type: "boolean", description: "主动用页眉/页脚印刷页码校准 PDF 偏移" },
+        force: { type: "boolean", description: "忽略已有缓存，重新探查" },
+      },
+      execute: (args, exec, progress) => {
+        const cwd = typeof exec?.cwd === "string" ? exec.cwd : process.cwd();
+        return runTocProbe(service, args as any, progress, cwd);
+      },
+      render: (_args, result) => formatTocProbeResult(result),
+    },
     {
       name: "tb_mineru_extract",
       description:
@@ -380,8 +411,8 @@ function mountCommand(scope: any, service: TextbookPipelineService): void {
   try {
     const dispose = scope.commands.register({
       name: "textbook",
-      description: "教材管线：help / books / lint / extract / figs / build",
-      input: { hint: "books | lint <md> | extract <bookId> <start> <end> | figs <src> <outDir> | build <md> [target]" },
+      description: "教材管线：help / books / toc / lint / extract / figs / build",
+      input: { hint: "books | toc <bookId> [--chapter N] [--engine MODE] | lint <md> | extract <bookId> <start> <end> | figs <src> <outDir> | build <md> [target]" },
       async handler(invocation: any) {
         const cwd = typeof invocation?.cwd === "string" ? invocation.cwd : process.cwd();
         return handleTextbookCommand(service, invocation?.rawInput ?? "", cwd);

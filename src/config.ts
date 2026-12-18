@@ -27,6 +27,10 @@ export interface TextbookPipelineConfig {
   mplPython?: string;
   /** 可选：Matplotlib 离线 wheel 目录，对应 TB_MPL_WHEEL_DIR */
   mplWheelDir?: string;
+  /** 可选：目录探查 OCR 解释器，对应 TB_TOC_PYTHON */
+  tocOcrPython?: string;
+  /** 可选：目录探查缓存目录，对应 TB_TOC_CACHE_DIR；缺省为 outputDir/toc */
+  tocCacheDir?: string;
   /** MinerU 可执行文件路径；若自定义则优先于 mineruKit */
   mineruExe: string;
   mineruHome: string;
@@ -112,10 +116,14 @@ export function resolveConfig(raw: unknown): TextbookPipelineConfig {
     : {}) as Record<string, unknown>;
   const mplPython = pickOptionalString(input.mplPython);
   const mplWheelDir = pickOptionalString(input.mplWheelDir);
+  const tocOcrPython = pickOptionalString(input.tocOcrPython);
+  const tocCacheDir = pickOptionalString(input.tocCacheDir);
   return {
     pythonExe: pickString(input.pythonExe, DEFAULT_CONFIG.pythonExe),
     ...(mplPython ? { mplPython } : {}),
     ...(mplWheelDir ? { mplWheelDir } : {}),
+    ...(tocOcrPython ? { tocOcrPython } : {}),
+    ...(tocCacheDir ? { tocCacheDir } : {}),
     mineruExe: pickString(input.mineruExe, DEFAULT_CONFIG.mineruExe),
     mineruHome: pickString(input.mineruHome, DEFAULT_CONFIG.mineruHome),
     mineruTier: pickString(input.mineruTier, DEFAULT_CONFIG.mineruTier),
@@ -152,6 +160,8 @@ export const Config = {
     pythonExe: { type: "string" },
     mplPython: { type: "string" },
     mplWheelDir: { type: "string" },
+    tocOcrPython: { type: "string" },
+    tocCacheDir: { type: "string" },
     mineruExe: { type: "string" },
     mineruHome: { type: "string" },
     mineruTier: { type: "string" },
